@@ -155,13 +155,27 @@ public class AsyncContextImpl implements AsyncContext, AsyncContextCallback {
         String path;
         String cpath;
         ServletRequest servletRequest = getRequest();
-        if (servletRequest instanceof HttpServletRequest) {
-            HttpServletRequest sr = (HttpServletRequest) servletRequest;
-            path = sr.getRequestURI();
-            cpath = sr.getContextPath();
-        } else {
-            path = request.getRequestURI();
-            cpath = request.getContextPath();
+        try {
+            if (servletRequest instanceof HttpServletRequest) {
+                HttpServletRequest sr = (HttpServletRequest) servletRequest;
+                path = sr.getRequestURI();
+                cpath = sr.getContextPath();
+            } else {
+                path = request.getRequestURI();
+                cpath = request.getContextPath();
+            }
+        } catch (IllegalStateException ise) {
+            failDispatch(ise);
+            throw ise;
+        }
+        int pos = 0;
+        if (!context.getAllowMultipleLeadingForwardSlashInPath()) {
+            do {
+                pos++;
+            } while (pos < path.length() && path.charAt(pos) == '/');
+            pos--;
+            path = path.substring(pos);
+
         }
         if (cpath.length() > 1) {
             path = path.substring(cpath.length());
@@ -169,7 +183,29 @@ public class AsyncContextImpl implements AsyncContext, AsyncContextCallback {
         if (!context.getDispatchersUseEncodedPaths()) {
             path = UDecoder.URLDecode(path, StandardCharsets.UTF_8);
         }
-        dispatch(path);
+        try {
+            dispatch(path);
+        } catch (UnsupportedOperationException | IllegalArgumentException e) {
+            failDispatch(e);
+            throw e;
+        }
+    }
+
+
+    private void failDispatch(RuntimeException t) {
+        if (request.getCoyoteRequest().isRequestThread()) {
+            return;
+        }
+        synchronized (asyncContextLock) {
+            if (dispatch != null) {
+                return;
+            }
+            dispatch = () -> {
+                request.getCoyoteRequest().action(ActionCode.ASYNC_DISPATCHED, null);
+                throw t;
+            };
+            request.getCoyoteRequest().action(ActionCode.ASYNC_DISPATCH, null);
+        }
     }
 
     @Override
@@ -189,6 +225,15 @@ public class AsyncContextImpl implements AsyncContext, AsyncContextCallback {
                 throw new IllegalStateException(
                         sm.getString("asyncContextImpl.dispatchingStarted"));
             }
+            final RequestDispatcher requestDispatcher = servletContext.getRequestDispatcher(path);
+            if (!(requestDispatcher instanceof AsyncDispatcher)) {
+                // Fail before changing the state of the request so the caller can recover (e.g. complete() or
+                // dispatch to a different path)
+                throw new UnsupportedOperationException(
+                        sm.getString("asyncContextImpl.noAsyncDispatcher"));
+            }
+            final AsyncDispatcher applicationDispatcher =
+                    (AsyncDispatcher) requestDispatcher;
             if (request.getAttribute(ASYNC_REQUEST_URI)==null) {
                 request.setAttribute(ASYNC_REQUEST_URI, request.getRequestURI());
                 request.setAttribute(ASYNC_CONTEXT_PATH, request.getContextPath());
@@ -196,13 +241,6 @@ public class AsyncContextImpl implements AsyncContext, AsyncContextCallback {
                 request.setAttribute(ASYNC_PATH_INFO, request.getPathInfo());
                 request.setAttribute(ASYNC_QUERY_STRING, request.getQueryString());
             }
-            final RequestDispatcher requestDispatcher = servletContext.getRequestDispatcher(path);
-            if (!(requestDispatcher instanceof AsyncDispatcher)) {
-                throw new UnsupportedOperationException(
-                        sm.getString("asyncContextImpl.noAsyncDispatcher"));
-            }
-            final AsyncDispatcher applicationDispatcher =
-                    (AsyncDispatcher) requestDispatcher;
             final ServletRequest servletRequest = getRequest();
             final ServletResponse servletResponse = getResponse();
             this.dispatch = new AsyncRunnable(
